@@ -1,0 +1,351 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Firebase_ESP_Client.h>
+#include <addons/TokenHelper.h>
+#include "HX711.h"
+#include <ArduinoJson.h>
+#include <NTPClient.h>
+#include <WiFiUdp.h>
+#include <time.h>
+
+#define soloPin     D7
+#define buzzerPin   D1
+#define gasPin      A0
+#define ledPin      D4
+#define loadData    D5
+#define loadClock   D6
+
+#define relayOn     LOW
+#define relayOff    HIGH
+#define buzzerOn    LOW
+#define buzzerOff   HIGH
+#define gasLimit    400
+
+#define apiKey      "AIzaSyAbohekiAbD-vJUcAXtHkuoOeihDKbSmBs"
+#define projId      "my-sentry-gas-final"
+#define dbUser      "hub@sentry.com"
+#define dbPass      "123456"
+#define dbPath      "hubs/SENTRY_HUB_V1"
+
+const float minWeight = 4700.0;
+const float maxWeight = 7000.0;
+const float usageThreshold = 50.0; // Sudden drop threshold
+
+ESP8266WebServer server(80);
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+HX711 scale;
+
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 19800); 
+
+String wifiName = "";
+String wifiPass = "";
+bool tryToConnect = false;
+bool isConnected = false;
+bool isGasLeak = false;
+
+float calVal = 215.75; 
+float dailyGasBudget = 0.0;
+bool isAutoShutoff = false;
+bool manualValveOn = true;
+bool isTargetSet = false;
+float targetShutoffWeight = 0.0;
+
+float prevWeight = 0.0;
+float dailyUsage = 0.0;
+String currentDate = "";
+float lastCloudUploadWeight = 0.0; 
+
+unsigned long lastCheck = 0;
+unsigned long lastRemoteCheck = 0;
+unsigned long stabilizationTimer = 0;
+
+String getFormattedDate() {
+  unsigned long epochTime = timeClient.getEpochTime();
+  struct tm *ptm = gmtime ((time_t *)&epochTime);
+  int monthDay = ptm->tm_mday;
+  int currentMonth = ptm->tm_mon + 1;
+  int currentYear = ptm->tm_year + 1900;
+  String monthStr = currentMonth < 10 ? "0" + String(currentMonth) : String(currentMonth);
+  String dayStr = monthDay < 10 ? "0" + String(monthDay) : String(monthDay);
+  return String(currentYear) + "-" + monthStr + "-" + dayStr;
+}
+
+void loadTodayUsage() {
+  if (isConnected && Firebase.ready()) {
+    Serial.println("Loading today's usage from Firebase...");
+    String historyPath = String(dbPath) + "/cylinder_events/USAGE_" + currentDate;
+    if (Firebase.Firestore.getDocument(&fbdo, projId, "", historyPath.c_str(), "")) {
+      StaticJsonDocument<2048> doc;
+      deserializeJson(doc, fbdo.payload().c_str());
+      if (doc.containsKey("fields") && doc["fields"].containsKey("usage")) {
+         JsonObject usageField = doc["fields"]["usage"];
+         if (usageField.containsKey("doubleValue")) dailyUsage = usageField["doubleValue"];
+         else if (usageField.containsKey("integerValue")) dailyUsage = usageField["integerValue"].as<float>();
+         Serial.print("Loaded Daily Usage: "); Serial.println(dailyUsage);
+      }
+    }
+  }
+}
+
+void handleConfig() {
+  server.send(200, "text/plain", "connected");
+  if (server.hasArg("ssid") && server.hasArg("password")) {
+    wifiName = server.arg("ssid");
+    wifiPass = server.arg("password");
+    tryToConnect = true;
+    Serial.println("Received WiFi Credentials via App");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("System Starting...");
+
+  pinMode(soloPin, OUTPUT);
+  digitalWrite(soloPin, relayOff);
+  
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, buzzerOff);
+  
+  pinMode(ledPin, OUTPUT);
+  pinMode(gasPin, INPUT);
+
+  scale.begin(loadData, loadClock);
+  scale.set_scale(calVal);
+  scale.tare(); 
+  Serial.println("Scale Initialized");
+
+  timeClient.begin();
+  
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("Sentry-Hub_V1");
+  server.on("/config", HTTP_POST, handleConfig);
+  server.begin();
+  Serial.println("AP Mode Started: Sentry-Hub_V1");
+}
+
+void loop() {
+  server.handleClient();
+
+  if (tryToConnect) {
+      Serial.print("Connecting to WiFi: "); Serial.println(wifiName);
+      WiFi.begin(wifiName.c_str(), wifiPass.c_str());
+      unsigned long start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+        digitalWrite(ledPin, !digitalRead(ledPin));
+        delay(500);
+        Serial.print(".");
+      }
+      Serial.println("");
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("WiFi Connected!");
+        digitalWrite(ledPin, LOW);
+        config.api_key = apiKey;
+        config.service_account.data.project_id = projId;
+        auth.user.email = dbUser;
+        auth.user.password = dbPass;
+        config.token_status_callback = tokenStatusCallback;
+        Firebase.begin(&config, &auth);
+        Firebase.reconnectWiFi(true);
+        isConnected = true;
+        tryToConnect = false;
+        
+        timeClient.update();
+        currentDate = getFormattedDate();
+        loadTodayUsage(); 
+
+        if (scale.is_ready()) {
+            float w = scale.get_units(5);
+            if (w < 0) w = 0;
+            prevWeight = w;
+            lastCloudUploadWeight = w;
+        }
+      } else { 
+        Serial.println("WiFi Connection Failed");
+        tryToConnect = false; 
+      }
+  }
+
+  if(Serial.available()) {
+    char temp = Serial.read();
+    if(temp == '+' || temp == 'a') calVal += 10;
+    else if(temp == '-' || temp == 'z') calVal -= 10;
+    scale.set_scale(calVal);
+    Serial.print("New Calibration Value: "); Serial.println(calVal);
+  }
+  
+  if (millis() - lastCheck > 1000) {
+      lastCheck = millis();
+
+      int gasValue = analogRead(gasPin);
+      float currentWeight = scale.get_units();
+      
+      if (currentWeight < 0) currentWeight = 0.0;
+
+      // --- Serial Print for Debugging ---
+      Serial.print("Weight: "); Serial.print(currentWeight); Serial.print(" g | ");
+      Serial.print("Gas Val: "); Serial.println(gasValue);
+
+      float percentage = ((currentWeight - minWeight) / (maxWeight - minWeight)) * 100.0;
+      if (percentage > 100.0) percentage = 100.0;
+      if (percentage < 0.0) percentage = 0.0;
+      int finalGasLevel = (int)percentage;
+
+      bool isValidGasRange = (currentWeight >= minWeight && currentWeight <= maxWeight);
+
+      if (isConnected) {
+         timeClient.update();
+         String newDate = getFormattedDate();
+         if (newDate != currentDate) {
+             Serial.println("New Day Detected! Resetting Daily Usage.");
+             dailyUsage = 0.0;
+             currentDate = newDate;
+             loadTodayUsage(); 
+             lastCloudUploadWeight = currentWeight;
+         }
+
+         if (millis() - stabilizationTimer > 15000) {
+             float diff = prevWeight - currentWeight;
+
+             if (currentWeight < 100.0) {
+                 Serial.println("Cylinder Removed (Weight < 100g)");
+                 prevWeight = currentWeight; 
+             }
+             else if (diff > usageThreshold) {
+                 Serial.print("Sudden Drop Ignored: "); Serial.println(diff);
+                 prevWeight = currentWeight; 
+             }
+             else if (diff > 2.0) { // Small usage detected
+                 if (isValidGasRange) {
+                     dailyUsage += diff;
+                     Serial.print("Usage Detected: "); Serial.print(diff);
+                     Serial.print(" | Total Daily: "); Serial.println(dailyUsage);
+                     prevWeight = currentWeight;
+                 } else {
+                     prevWeight = currentWeight;
+                 }
+             }
+             else if (diff < -2.0) { // Weight increased
+                 prevWeight = currentWeight;
+             }
+         } else {
+             Serial.println("Stabilizing...");
+             prevWeight = currentWeight;
+             lastCloudUploadWeight = currentWeight;
+         }
+      }
+
+      if (isConnected && Firebase.ready()) {
+         FirebaseJson update;
+         update.set("fields/gasWeight/doubleValue", currentWeight);
+         update.set("fields/gasLevel/integerValue", finalGasLevel);
+         Firebase.Firestore.patchDocument(&fbdo, projId, "", dbPath, update.raw(), "gasWeight,gasLevel");
+      
+         if (isValidGasRange && currentDate != "" && dailyUsage > 0) {
+            // *** 5g THRESHOLD CHECK HERE ***
+            float changeSinceLastUpload = abs(lastCloudUploadWeight - currentWeight);
+            
+            if (changeSinceLastUpload >= 5.0 && (millis() - stabilizationTimer > 15000)) { 
+               Serial.println(">>> Updating History (Usage > 5g) <<<");
+               
+               String historyPath = String(dbPath) + "/cylinder_events/USAGE_" + currentDate;
+               FirebaseJson historyJson;
+               historyJson.set("fields/event/stringValue", "Daily Usage");
+               historyJson.set("fields/usage/doubleValue", dailyUsage);
+               historyJson.set("fields/date/stringValue", currentDate);
+               Firebase.Firestore.patchDocument(&fbdo, projId, "", historyPath.c_str(), historyJson.raw(), "");
+               
+               lastCloudUploadWeight = currentWeight; // Reset threshold tracker
+            }
+         }
+      }
+
+      if (gasValue > gasLimit) {
+          digitalWrite(soloPin, relayOff); 
+          digitalWrite(buzzerPin, buzzerOn);
+          manualValveOn = false; 
+
+          if (!isGasLeak) {
+             isGasLeak = true;
+             Serial.println("!!! GAS LEAK DETECTED !!!");
+             if (isConnected && Firebase.ready()) {
+                FirebaseJson update;
+                update.set("fields/valveOn/booleanValue", false);
+                update.set("fields/gasLeak/booleanValue", true); 
+                Firebase.Firestore.patchDocument(&fbdo, projId, "", dbPath, update.raw(), "valveOn,gasLeak");
+             }
+          }
+      } else {
+          digitalWrite(buzzerPin, buzzerOff);
+          if (isGasLeak) {
+             isGasLeak = false;
+             Serial.println("Gas Leak Resolved");
+             if (isConnected && Firebase.ready()) {
+                FirebaseJson update;
+                update.set("fields/gasLeak/booleanValue", false); 
+                Firebase.Firestore.patchDocument(&fbdo, projId, "", dbPath, update.raw(), "gasLeak");
+             }
+          }
+
+          if (isConnected && Firebase.ready()) {
+             if (millis() - lastRemoteCheck > 2000) { 
+                 lastRemoteCheck = millis();
+                 if (Firebase.Firestore.getDocument(&fbdo, projId, "", dbPath, "")) {
+                    StaticJsonDocument<2048> doc;
+                    deserializeJson(doc, fbdo.payload().c_str());
+                    if (doc.containsKey("fields")) {
+                       JsonObject fields = doc["fields"];
+                       if (fields.containsKey("valveOn")) manualValveOn = fields["valveOn"]["booleanValue"];
+                       if (fields.containsKey("autoShutoff")) isAutoShutoff = fields["autoShutoff"]["booleanValue"];
+                       if (fields.containsKey("dailyGasBudget")) {
+                          float cloudBudget = 0.0;
+                          if (fields["dailyGasBudget"].containsKey("doubleValue")) cloudBudget = fields["dailyGasBudget"]["doubleValue"];
+                          else if (fields["dailyGasBudget"].containsKey("integerValue")) cloudBudget = fields["dailyGasBudget"]["integerValue"].as<float>();
+
+                          if (abs(cloudBudget - dailyGasBudget) > 0.1) {
+                              if (cloudBudget == 0.0) {
+                                  dailyUsage = 0.0;
+                                  prevWeight = currentWeight; 
+                                  lastCloudUploadWeight = currentWeight;
+                                  stabilizationTimer = millis(); 
+                              }
+                              dailyGasBudget = cloudBudget;
+                              if (dailyGasBudget > 0) {
+                                  targetShutoffWeight = currentWeight - dailyGasBudget;
+                                  if(targetShutoffWeight < 0) targetShutoffWeight = 0;
+                                  isTargetSet = true;
+                              } else {
+                                  isTargetSet = false;
+                              }
+                          }
+                       }
+                    }
+                 }
+             }
+
+             bool shouldBeOn = manualValveOn;
+             if (isAutoShutoff && isTargetSet && dailyGasBudget > 0) {
+                 if (currentWeight <= targetShutoffWeight) {
+                    shouldBeOn = false;
+                    if (manualValveOn == true) { 
+                        manualValveOn = false;
+                        dailyGasBudget = 0.0;
+                        isTargetSet = false;
+                        Serial.println("Auto Shutoff Triggered: Budget Exceeded");
+                        FirebaseJson update;
+                        update.set("fields/dailyGasBudget/doubleValue", 0.0);
+                        update.set("fields/valveOn/booleanValue", false);
+                        Firebase.Firestore.patchDocument(&fbdo, projId, "", dbPath, update.raw(), "dailyGasBudget,valveOn");
+                    }
+                 }
+             }
+             if (shouldBeOn) digitalWrite(soloPin, relayOn);
+             else digitalWrite(soloPin, relayOff);
+          }
+      }
+  }
+}
